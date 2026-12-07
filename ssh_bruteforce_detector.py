@@ -76,16 +76,18 @@ LOG_LINE_RE = re.compile(
 
 # "Failed password for root from 203.0.113.45 port 56131 ssh2"
 # "Failed password for invalid user admin from 198.51.100.77 port 40022 ssh2"
+# The user groups are greedy on purpose: the attacker chooses the username and can put
+# " from <fake IP> port 1" inside it, so the real IP is the LAST "from ... port N".
 FAILED_LOGIN_RE = re.compile(
     r"^Failed (?P<method>password|keyboard-interactive/pam) for "
-    r"(?:invalid user )?(?P<user>.*?) from (?P<ip>\S+) port \d+"
+    r"(?:invalid user )?(?P<user>.*) from (?P<ip>\S+) port \d+"
 )
 
 # "Invalid user oracle from 198.51.100.77 port 40022"   (username probing)
-INVALID_USER_RE = re.compile(r"^Invalid user (?P<user>.*?) from (?P<ip>\S+)(?: port \d+)?\s*$")
+INVALID_USER_RE = re.compile(r"^Invalid user (?P<user>.*) from (?P<ip>\S+)(?: port \d+)?\s*$")
 
 # "Accepted password for root from 198.51.100.9 port 44122 ssh2"
-ACCEPTED_LOGIN_RE = re.compile(r"^Accepted (?P<method>\S+) for (?P<user>.*?) from (?P<ip>\S+) port \d+")
+ACCEPTED_LOGIN_RE = re.compile(r"^Accepted (?P<method>\S+) for (?P<user>.*) from (?P<ip>\S+) port \d+")
 
 # rsyslog collapses identical lines: "message repeated 5 times: [ Failed password for ...]"
 REPEATED_RE = re.compile(r"^message repeated (?P<count>\d+) times: \[\s*(?P<inner>.*?)\]\s*$")
@@ -213,6 +215,7 @@ class SourceStats:
     flagged_at: Optional[datetime] = None
     logins_after_flag: list = field(default_factory=list)       # successful logins once flagged
     recent_failures: deque = field(default_factory=deque)       # sliding-window timestamps
+    recent_invalid: deque = field(default_factory=deque)        # same, for invalid-user probes
     geo: dict = field(default_factory=dict)
 
     @property
@@ -245,35 +248,40 @@ class BruteForceDetector:
 
         stats = self.sources.get(event.ip)
         if stats is None:
-            stats = self.sources[event.ip] = SourceStats(event.ip, recent_failures=deque(maxlen=self.threshold))
+            stats = self.sources[event.ip] = SourceStats(event.ip, recent_failures=deque(maxlen=self.threshold),
+                                                         recent_invalid=deque(maxlen=self.threshold))
         stats.first_seen = stats.first_seen or event.timestamp
         stats.last_seen = event.timestamp
 
+        # Invalid-user probes have their own counter (so the "Failed password for invalid
+        # user" line that follows is not counted twice) and can flag an IP on their own:
+        # servers with PasswordAuthentication no log probes but no failed passwords.
         if event.event_type == INVALID_USER:
             stats.invalid_user_attempts += event.count
-            return
-
-        stats.failed_attempts += event.count                   # <- the core counter
-        stats.usernames[event.user] += event.count
-        if not stats.flagged and self._reached_threshold(stats, event):
+            kind, total, recent = "invalid-user probes", stats.invalid_user_attempts, stats.recent_invalid
+        else:
+            stats.failed_attempts += event.count                   # <- the core counter
+            stats.usernames[event.user] += event.count
+            kind, total, recent = "failed logins", stats.failed_attempts, stats.recent_failures
+        if not stats.flagged and self._reached_threshold(total, recent, event):
             stats.flagged_at = event.timestamp
-            self._raise_alert(stats)
+            self._raise_alert(stats, kind, total)
 
-    def _reached_threshold(self, stats: SourceStats, event: AuthEvent) -> bool:
+    def _reached_threshold(self, total: int, recent: deque, event: AuthEvent) -> bool:
         if self.window is None:
-            return stats.failed_attempts >= self.threshold
-        # Sliding window: keep the last `threshold` failure times; flag when the
-        # oldest and newest of them are no further apart than the window.
-        recent = stats.recent_failures
+            return total >= self.threshold
+        # Sliding window: keep the last `threshold` event times; flag when they all fit
+        # inside the window. max/min, not last/first: input can go back in time (files
+        # given newest first, clocks set back when daylight saving time ends).
         recent.extend([event.timestamp] * min(event.count, self.threshold))
-        return len(recent) == self.threshold and recent[-1] - recent[0] <= self.window
+        return len(recent) == self.threshold and max(recent) - min(recent) <= self.window
 
-    def _raise_alert(self, stats: SourceStats) -> None:
+    def _raise_alert(self, stats: SourceStats, kind: str, total: int) -> None:
         stats.geo = self.geo.lookup(stats.ip)
         if self.window is None:
-            what = f"{stats.failed_attempts} failed logins (threshold {self.threshold})"
+            what = f"{total} {kind} (threshold {self.threshold})"
         else:
-            what = f"{self.threshold} failed logins within {format_minutes(self.window)}"
+            what = f"{self.threshold} {kind} within {format_minutes(self.window)}"
         self.console.alert(
             "ALERT",
             f"{stats.flagged_at:%Y-%m-%d %H:%M:%S}  {stats.ip}  {what}  | {geo_label(stats.geo)}",
@@ -291,6 +299,11 @@ class BruteForceDetector:
             f"{event.timestamp:%Y-%m-%d %H:%M:%S}  {event.ip}  logged in as '{event.user}' "
             f"({event.method}) after {stats.failed_attempts} failed attempts - possible compromise!",
         )
+
+    def failure_totals(self) -> tuple[int, int]:
+        """(failed logins in total, source IPs with at least one failure)."""
+        failing = [s.failed_attempts for s in self.sources.values() if s.failed_attempts]
+        return sum(failing), len(failing)
 
     def flagged(self) -> list[SourceStats]:
         rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2}
@@ -317,7 +330,10 @@ class GeoLocator:
                 import maxminddb
             except ImportError:
                 raise SystemExit("Offline GeoIP needs the maxminddb package:  pip install maxminddb")
-            self.reader = maxminddb.open_database(db_path)
+            try:
+                self.reader = maxminddb.open_database(db_path)
+            except (OSError, ValueError, RuntimeError) as exc:   # InvalidDatabaseError is a RuntimeError
+                raise SystemExit(f"Cannot open GeoIP database {db_path}: {exc}")
 
     def lookup(self, ip: str) -> dict:
         if ip not in self.cache:
@@ -427,6 +443,13 @@ def top_users(stats: SourceStats, n: int = 3) -> str:
     return ", ".join(f"{user or '(empty)'}({count})" for user, count in stats.usernames.most_common(n))
 
 
+def csv_safe(value):
+    """Stop spreadsheets from running attacker-chosen usernames as formulas (CSV injection)."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
 CSV_FIELDS = [
     "severity", "ip", "failed_attempts", "invalid_user_attempts", "unique_usernames",
     "top_usernames", "first_seen", "last_seen", "flagged_at", "successful_logins_after_flag",
@@ -434,11 +457,11 @@ CSV_FIELDS = [
 ]
 
 
-def report_rows(detector: BruteForceDetector) -> list[dict]:
+def report_rows(flagged: list[SourceStats], threshold: int) -> list[dict]:
     rows = []
-    for s in detector.flagged():
+    for s in flagged:
         rows.append({
-            "severity": s.severity(detector.threshold),
+            "severity": s.severity(threshold),
             "ip": s.ip,
             "failed_attempts": s.failed_attempts,
             "invalid_user_attempts": s.invalid_user_attempts,
@@ -456,9 +479,9 @@ def report_rows(detector: BruteForceDetector) -> list[dict]:
     return rows
 
 
-def print_summary(detector: BruteForceDetector, rows: list[dict], console: Console, top: int) -> None:
-    total_failed = sum(s.failed_attempts for s in detector.sources.values())
-    attackers = sum(1 for s in detector.sources.values() if s.failed_attempts)
+def print_summary(detector: BruteForceDetector, flagged: list[SourceStats], rows: list[dict],
+                  console: Console, top: int) -> None:
+    total_failed, attackers = detector.failure_totals()
     critical = sum(1 for r in rows if r["severity"] == "CRITICAL")
     window = format_minutes(detector.window) if detector.window else "whole log"
     rule = "=" * 78
@@ -474,10 +497,9 @@ def print_summary(detector: BruteForceDetector, rows: list[dict], console: Conso
         print(console.paint("\n No IP reached the threshold.", "OK"))
         return
 
-    ip_width = max(15, max(len(r["ip"]) for r in rows[:top]))
+    ip_width = max([15] + [len(r["ip"]) for r in rows[:top]])
     header = f" {'SEVERITY':<9} {'SOURCE':<{ip_width}} {'FAILS':>6}  {'COUNTRY':<16} {'TOP USERNAMES'}"
     print(f"\n{console.paint(header, 'BOLD')}\n {'-' * 76}")
-    flagged = detector.flagged()
     for r, stats in zip(rows[:top], flagged):
         country = (r["country_code"] or r["country"] or "-")[:16]
         severity = console.paint(f"{r['severity']:<9}", r["severity"])
@@ -486,18 +508,21 @@ def print_summary(detector: BruteForceDetector, rows: list[dict], console: Conso
         print(console.paint(f" ... and {len(rows) - top} more in the exported reports", "DIM"))
 
 
-def export_reports(detector: BruteForceDetector, rows: list[dict], args: argparse.Namespace) -> list[Path]:
+def export_reports(detector: BruteForceDetector, flagged: list[SourceStats], rows: list[dict],
+                   args: argparse.Namespace) -> list[Path]:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     generated = datetime.now(timezone.utc)
-    stem = out_dir / f"ssh_bruteforce_{datetime.now():%Y%m%d-%H%M%S}"   # local time in the file name
+    total_failed, attackers = detector.failure_totals()
+    # Local time to the microsecond in the name; mode "x" fails rather than overwrite a report.
+    stem = out_dir / f"ssh_bruteforce_{datetime.now():%Y%m%d-%H%M%S-%f}"
     written = []
 
     csv_path = stem.with_suffix(".csv")
-    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+    with csv_path.open("x", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows({k: csv_safe(v) for k, v in row.items()} for row in rows)
     written.append(csv_path)
 
     metadata = {
@@ -507,25 +532,23 @@ def export_reports(detector: BruteForceDetector, rows: list[dict], args: argpars
         "threshold": detector.threshold,
         "window_minutes": detector.window.total_seconds() / 60 if detector.window else None,
         "lines_scanned": detector.lines_scanned,
-        "failed_logins_total": sum(s.failed_attempts for s in detector.sources.values()),
-        "source_ips_with_failures": sum(1 for s in detector.sources.values() if s.failed_attempts),
+        "failed_logins_total": total_failed,
+        "source_ips_with_failures": attackers,
         "flagged_ip_count": len(rows),
     }
-    detail = {s.ip: s for s in detector.flagged()}
-    flagged = [
-        {**row,
-         "usernames": dict(detail[row["ip"]].usernames.most_common()),
-         "successful_logins_after_flag": detail[row["ip"]].logins_after_flag}
-        for row in rows
+    records = [
+        {**row, "usernames": dict(s.usernames.most_common()), "successful_logins_after_flag": s.logins_after_flag}
+        for row, s in zip(rows, flagged)
     ]
     json_path = stem.with_suffix(".json")
-    json_path.write_text(json.dumps({"report": metadata, "flagged_ips": flagged}, indent=2), encoding="utf-8")
+    with json_path.open("x", encoding="utf-8") as handle:
+        json.dump({"report": metadata, "flagged_ips": records}, handle, indent=2)
     written.append(json_path)
 
     if args.jsonl:   # one self-contained event per line: what Splunk/ELK ingest most easily
         jsonl_path = stem.with_suffix(".jsonl")
-        with jsonl_path.open("w", encoding="utf-8") as handle:
-            for record in flagged:
+        with jsonl_path.open("x", encoding="utf-8") as handle:
+            for record in records:
                 event = {"event_type": "ssh_bruteforce", "report_generated_at": metadata["generated_at"],
                          "threshold": detector.threshold, **record}
                 handle.write(json.dumps(event) + "\n")
@@ -561,6 +584,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
     if args.threshold < 1:
         parser.error("--threshold must be at least 1")
+    if args.top < 0:
+        parser.error("--top must be 0 or more")
     if args.window is not None and args.window <= 0:
         parser.error("--window must be positive")
     args.ipinfo_token = args.ipinfo_token or os.environ.get("IPINFO_TOKEN")   # kept out of --help
@@ -580,6 +605,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     detector = BruteForceDetector(args.threshold, window, geo, console)
 
     print(console.paint(f"Scanning {', '.join(args.logfiles)} for SSH brute-force activity...", "BOLD"))
+    status = 0
     for path in args.logfiles:
         clock = TimestampParser(args.year)                     # year inference is per file
         try:
@@ -589,18 +615,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if event:
                     detector.process(event)
         except FileNotFoundError:
-            console.warn(f"File not found: {path}")
-            return 2
+            console.warn(f"File not found, skipped: {path}")
+            status = 2
         except PermissionError:
             console.warn(f"Permission denied: {path} (auth logs are usually readable only by root "
-                         "and the 'adm' group; try sudo)")
-            return 2
+                         "and the 'adm' group; try sudo), skipped")
+            status = 2
 
-    rows = report_rows(detector)
-    paths = export_reports(detector, rows, args)        # write files first: they are the real output
-    print_summary(detector, rows, console, args.top)
+    flagged = detector.flagged()
+    rows = report_rows(flagged, detector.threshold)
+    paths = export_reports(detector, flagged, rows, args)   # write files first: they are the real output
+    print_summary(detector, flagged, rows, console, args.top)
     print("\nReports written:\n" + "\n".join(f"  {p}" for p in paths))
-    return 0
+    return status                                           # 2 if any file was skipped
 
 
 if __name__ == "__main__":
