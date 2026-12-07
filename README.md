@@ -197,7 +197,7 @@ Attackers choose the usernames that end up in the log, so the input is treated a
 
 | What | Why |
 |---|---|
-| Python 3.9 or newer | runs the tool (CI tests 3.9 and 3.12) |
+| Python 3.12 or newer | runs the tool (CI tests 3.12 and 3.13) |
 | A Linux auth log | `/var/log/auth.log` (Debian/Ubuntu), `/var/log/secure` (RHEL), or `journalctl` output |
 | Internet (optional) | GeoIP lookups through ipinfo.io |
 
